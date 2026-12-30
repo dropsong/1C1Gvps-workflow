@@ -1,6 +1,6 @@
 # 1C1G 轻量公网 VPS 全栈个人工作流搭建与避坑指南
 
-> 本文记录如何将一台 **1 vCPU / 1 GB RAM / 30 GB 磁盘** 的轻量公网 VPS（以 Google Cloud 免费层 `e2-micro` 俄勒冈节点 + Debian 13 为例），配合一个自有域名、Cloudflare、桌面端 Clash Verge Rev、Tailscale 与移动端 `sing-box`，打造成一套**极低内存占用（常驻约 380–420 MiB）、高安全性、低成本、可长期维护**的个人基础设施工作流。
+> 本文记录如何将一台 **1 vCPU / 1 GB RAM / 30 GB 磁盘** 的轻量公网 VPS（以 Google Cloud 免费层 `e2-micro` 俄勒冈节点 + Debian 13 为例），配合一个自有域名、Cloudflare、桌面端 Clash Verge Rev、Tailscale 与移动端 `sing-box`，打造成一套**极低内存占用（含 VPS Tailscale 私有管理面常驻约 450–490 MiB）、公网零 SSH 暴露、低成本、可长期维护**的个人基础设施工作流。
 >
 > **文档说明**：文中所有域名、IP、密钥、UUID、Token 均已脱敏为占位符（如 `example.com`、`<YOUR_VPS_IP>`、`<YOUR_UUID>`），读者按步骤替换为自己的信息即可完整复现。
 
@@ -26,6 +26,7 @@
    - [服务 3：Memos（带数学公式的碎片化笔记、轻量书签与临时文件中转）](#34-服务-3memos带数学公式的碎片化笔记轻量书签与临时文件中转)
    - [服务 4：dufs（Zotero WebDAV 附件同步服务）](#35-服务-4dufszotero-webdav-附件同步服务)
    - [服务 5：vnstat + Shell + Cron + Telegram（流量与健康监控告警）](#36-服务-5vnstat--shell--cron--telegram流量与健康监控告警)
+   - [服务 6：Tailscale（VPS 私有隧道管理面、收口公网 22 与停用 fail2ban）](#37-服务-6tailscalevps-私有隧道管理面收口公网-22-与停用-fail2ban)
 4. [桌面端配置：Linux + Clash Verge Rev + Tailscale](#四桌面端配置linux--clash-verge-rev--tailscale)
    - [Clash Verge Rev 注入自建 VPS（直连 + 机场中转双模式）](#41-clash-verge-rev-注入自建-vps直连--机场中转双模式)
    - [Clash Verge Rev 与 Tailscale 三层防冲突规则](#42-clash-verge-rev-与-tailscale-三层防冲突规则)
@@ -36,7 +37,7 @@
    - [完整移动端 sing-box 配置模板与 VLESS 分享链接](#52-完整移动端-sing-box-配置模板与-vless-分享链接)
    - [手机/平板导入后的必做设置与 Moonlight 串流](#53-手机平板导入后的必做设置与-moonlight-串流)
    - [手机端 sing-box 使用 Taildrop 双向互传文件](#54-手机端-sing-box-使用-taildrop-双向互传文件)
-6. [实战踩坑与排错全记录（9 个核心坑）](#六实战踩坑与排错全记录9-个核心坑)
+6. [实战踩坑与排错全记录（10 个核心坑）](#六实战踩坑与排错全记录10-个核心坑)
 7. [全链路验收清单](#七全链路验收清单)
 8. [远期扩展路线图](#八远期扩展路线图)
 
@@ -89,6 +90,7 @@ flowchart LR
     subgraph VPS["GCP 1C1G VPS (Standard Tier 200 GiB/月免费出站)"]
         CADDY["Caddy :443 (仅允许 CF 15个IP段)"]
         SB_S["sing-box :8443 (VLESS Reality)"]
+        TS_S["tailscaled (--accept-dns=false) -> sshd :22"]
         MEMOS["Memos 127.0.0.1:5230"]
         DUFS["dufs WebDAV 127.0.0.1:5240"]
         VN["vnstat + Cron -> Telegram"]
@@ -99,6 +101,7 @@ flowchart LR
     SB_M -->|"外网流量 -> <YOUR_VPS_IP>:8443"| SB_S
     ML --> SB_M
     SB_M <-->|"Tailscale P2P UDP 打洞直连 (不走 VPS 流量)"| TSL
+    TSL -->|"Tailscale 私有隧道 SSH (公网 22 已关闭)"| TS_S
     TSL --- SUN
 
     CF_O -->|"443 + 15年 Origin CA"| CADDY
@@ -110,7 +113,8 @@ flowchart LR
 
 | 组件 | 监听地址/端口 | 公网访问方式 | 域名与代理状态 | GCP 防火墙策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **SSH** | `0.0.0.0:22` | 仅 SSH 密钥（禁密码、禁 root） | 可选 `vps.example.com`（灰云） | 放行 `tcp:22`（未来接入 Tailscale 后可关闭公网 22） |
+| **SSH** | `0.0.0.0:22` | **仅经 Tailscale 私有隧道**（禁密码、禁 root，公网直连已关闭） | Tailscale IP `<YOUR_VPS_TS_IP>` | **删除 `default-allow-ssh`**，仅放行 GCP IAP（`35.235.240.0/20 -> tcp:22`）作控制台网页应急救援 |
+| **tailscaled** | WireGuard 隧道 | 私有 Tailnet（`gcp-vps` 节点） | — | 无需公网入站规则（自动打洞 / DERP） |
 | **Caddy** | `*:443` | 仅经 Cloudflare 回源 | `notes.example.com`（橙云）<br>`dav.example.com`（橙云） | **仅放行 Cloudflare 官方 15 个 IPv4 网段**访问 `tcp:443` |
 | **sing-box** | `*:8443` | VLESS + Reality 直连 / 机场中转 | `vps.example.com`（灰云）或裸 IP | 放行 `tcp:8443`（`0.0.0.0/0`） |
 | **Memos** | `127.0.0.1:5230` | 仅本机回环，由 Caddy 反代 | `https://notes.example.com` | 不对外开放 |
@@ -129,7 +133,8 @@ flowchart LR
 | 状态 | 运行服务 | 已用内存 | 可用内存 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | **改造前** | OS + 3x-ui 面板（`~103 MiB`）+ Xray（`~34 MiB`） | `~465 MiB` | `~498 MiB` | 仅跑代理就吃掉近一半内存 |
-| **改造后** | OS + `sing-box`（`~15 MiB`）+ `Caddy` + `Memos` + `dufs` + `vnstat` | **`~380–417 MiB`** | **`~546–587 MiB`** | **多跑了 4 个核心服务，可用内存反而增加了 ~50–90 MiB** |
+| **基础改造后** | OS + `sing-box`（`~15 MiB`）+ `Caddy` + `Memos` + `dufs` + `vnstat` + `fail2ban` | `~380–440 MiB` | `~520–587 MiB` | 多跑了 4 个核心服务，可用内存反而增加 |
+| **收口公网 SSH 后（最终态）** | 以上 5 项 + `tailscaled`（停用冗余 `fail2ban` 回收 `~20 MiB`） | **`~450–490 MiB`** | **`~474–510 MiB`** | **公网零 SSH 爆破面，物理可用内存仍接近一半** |
 
 ---
 
@@ -215,6 +220,7 @@ GCP 免费层 `e2-micro`（美西俄勒冈 `us-west1` 等符合条件的区域�
 核心思路：**最小暴露面 + 防恶意扫 IP 刷流量**。
 * **`tcp:443`**：只允许 Cloudflare 官方公布的 15 个 IPv4 回源网段访问。任何非 Cloudflare IP 直接扫描你的 VPS 443 端口时，数据包在进入 VPS 网卡前就会被 GCP VPC 防火墙直接丢弃——**不打到 Caddy，也不产生任何出站流量费用**。
 * **`tcp:8443`**：放行 `0.0.0.0/0` 给 `sing-box`（VLESS Reality 对未授权探测默认伪装回落，抗探测能力强）。
+* **`tcp:22`**：初期初始化阶段可暂保留 `default-allow-ssh`；待第 [3.7 节](#37-服务-6tailscalevps-私有隧道管理面收口公网-22-与停用-fail2ban) 将 VPS 接入 Tailscale 并验通私有 SSH 后，再替换为仅放行 GCP IAP（`35.235.240.0/20`）的 `allow-iap-ssh` 并删除 `default-allow-ssh`。
 * **旧端口**：彻底删除历史面板端口规则（如 `54321`、`2096`）。
 
 打开 GCP 控制台顶部右上角的 **激活 Cloud Shell（`>_`）**，执行以下几条命令即可一次性精确配置（自动拉取 Cloudflare 最新官方 IPv4 列表，零手抄出错风险）：
@@ -289,7 +295,7 @@ gcloud compute firewall-rules list \
    passwordauthentication no
    kbdinteractiveauthentication no
    ```
-   *(若仍有项为 `yes`，在 `/etc/ssh/sshd_config.d/99-hardening.conf` 中显式写死并 `sudo systemctl reload ssh`。)*
+   *(若仍有项为 `yes`，在 `/etc/ssh/sshd_config.d/99-hardening.conf` 中显式写死并 `sudo systemctl reload ssh`。完成第 3.7 节 VPS 接入 Tailscale 后，只需把本地 `~/.ssh/config` 的 `HostName` 改为 VPS 的 Tailscale IP `<YOUR_VPS_TS_IP>`，即可彻底关闭公网 22 端口。)*
 
 ---
 
@@ -694,7 +700,7 @@ DISK_INFO=$(df -h / | awk 'NR==2 {printf "%s / %s (%s)", $3, $2, $5}')
 svc_state() {
   if systemctl is-active --quiet "$1"; then echo "✅"; else echo "❌"; fi
 }
-SVC_LINE="sing-box:$(svc_state sing-box) caddy:$(svc_state caddy) memos:$(svc_state memos) webdav:$(svc_state zotero-webdav)"
+SVC_LINE="sing-box:$(svc_state sing-box) caddy:$(svc_state caddy) memos:$(svc_state memos) webdav:$(svc_state zotero-webdav) tailscale:$(svc_state tailscaled)"
 
 LEVEL="OK"
 ICON="📊"
@@ -766,6 +772,124 @@ sudo chmod 644 /etc/cron.d/vps-monitor
 sudo /usr/local/bin/vps-daily-report.sh --dry-run
 sudo /usr/local/bin/vps-daily-report.sh --daily
 ```
+
+---
+
+### 3.7 服务 6：`Tailscale`（VPS 私有隧道管理面、收口公网 `22` 与停用 `fail2ban`）
+
+**做什么的**：让 VPS 本身也加入你的 Tailnet（节点名如 `gcp-vps`），把 `ssh gcp` 管理流量迁入 Tailscale WireGuard 私有隧道，随后在 GCP VPC 防火墙中**彻底删除公网 `default-allow-ssh`**，仅保留 Google 官方 IAP 网段（`35.235.240.0/20 -> tcp:22`）供 GCP 控制台网页 SSH 作极端故障时的应急救援。这样公网扫描器完全触达不到 22 端口，原本专门守护 `sshd` 的 `fail2ban`（约占 `~20 MiB` 内存）也可以安全停用，基本抵消 `tailscaled` 的内存开销。
+
+> **严格防失联四项门禁（缺一不可，全部满足前严禁删除 `default-allow-ssh`）**：
+> 1. VPS 上 `tailscaled` 已设为开机自启（`systemctl is-enabled tailscaled` 为 `enabled`）且在线；
+> 2. 已在 Tailscale 网页后台为 `gcp-vps` **禁用密钥过期（`Disable key expiry`）**，防止 180 天后静默断联；
+> 3. 已关闭指向公网 IP 的旧 SSH `ControlMaster` 复用连接，并在本地 Clash Verge 运行状态下验通**全新**经 Tailscale IP 的 SSH 登录（确认 `$SSH_CONNECTION` 为 `100.x -> 100.y 22`）；
+> 4. VPS 启动 Tailscale 时必须带 **`--accept-dns=false`**，确认 `/etc/resolv.conf` 仍指向 GCP 元数据 DNS `169.254.169.254`，不干扰 `sing-box`。
+
+#### 步骤 A：在 VPS 上安装并静默接入 Tailscale
+
+在本地电脑先将 Tailscale Admin 生成的 Reusable Auth Key 暂存为仅本人可读文件（如 `~/Documents/tmp-tailscale-key.txt`），通过管道写入 VPS 的 `chmod 600` 临时文件并由 `trap` 立刻销毁（避免密钥出现在终端输出、Shell 历史或进程参数中）：
+
+```bash
+# 1. 在 VPS 安装官方 Tailscale 包并设为开机自启
+ssh gcp '
+set -e
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo systemctl enable --now tailscaled
+tailscale version
+'
+
+# 2. 安全传输 Auth Key 并静默入网（全程不打印密钥，结束后立即删除 /run/ts.authkey）
+python3 -c '
+import os, subprocess
+key = open(os.path.expanduser("~/Documents/tmp-tailscale-key.txt")).read().strip()
+assert key.startswith("tskey-")
+subprocess.run(
+    ["ssh", "gcp", "sudo install -m 600 /dev/null /run/ts.authkey && sudo tee /run/ts.authkey >/dev/null"],
+    input=key + "\n", text=True, check=True
+)
+' && ssh gcp '
+set -e
+trap "sudo rm -f /run/ts.authkey" EXIT
+sudo tailscale up --auth-key="file:/run/ts.authkey" --hostname=gcp-vps --accept-dns=false
+sudo rm -f /run/ts.authkey
+tailscale ip -4
+tailscale status
+cat /etc/resolv.conf   # 确认仍为 nameserver 169.254.169.254
+'
+```
+
+记下输出的 VPS Tailscale IPv4（下文记作 `<YOUR_VPS_TS_IP>`）。
+
+#### 步骤 B：在 Tailscale 网页后台禁用密钥过期
+
+打开 [Tailscale Admin Console → Machines](https://login.tailscale.com/admin/machines)：
+1. 刷新列表确认 `gcp-vps` 已上线（若开启了 Device Approval 需先审批）；
+2. 点击 `gcp-vps` 右侧 `...` 菜单 → **Disable key expiry**；
+3. 确认节点下方已出现 **`Expiry disabled`** 标识。
+
+#### 步骤 C：切换本机 `~/.ssh/config` 并通过切流前验收
+
+将本机 `~/.ssh/config` 中的 `HostName` 从公网 IP 改为 `<YOUR_VPS_TS_IP>`（确保权限为 `600`、属主为当前普通用户）：
+
+```sshconfig
+Host gcp
+    HostName <YOUR_VPS_TS_IP>
+    User <YOUR_LINUX_USER>
+    IdentityFile ~/.ssh/id_ed25519_gcp
+    ServerAliveInterval 30
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 10m
+
+# 备用公网地址参考（仅当临时重新放行公网 22 端口时可用）
+# Host gcp-pub
+#     HostName <YOUR_VPS_IP>
+#     User <YOUR_LINUX_USER>
+#     IdentityFile ~/.ssh/id_ed25519_gcp
+```
+
+退出指向旧公网 IP 的 `ControlMaster` 复用连接，并强制验证一条**全新的** Tailscale SSH 连接：
+
+```bash
+ssh -O exit -o ControlPath=~/.ssh/cm-<YOUR_LINUX_USER>@<YOUR_VPS_IP>:22 <YOUR_VPS_IP> 2>/dev/null || true
+tailscale ping -c 3 <YOUR_VPS_TS_IP>
+ssh -o StrictHostKeyChecking=accept-new gcp 'hostname && echo "SSH_CONNECTION=$SSH_CONNECTION"'
+# 期望输出: SSH_CONNECTION=<YOUR_PC_TAILSCALE_IP> <随机端口> <YOUR_VPS_TS_IP> 22
+```
+
+#### 步骤 D：在 GCP Cloud Shell 用 `allow-iap-ssh` 替换 `default-allow-ssh`
+
+确认上面四项门禁全部通过后，打开 GCP 控制台 **Cloud Shell（`>_`）** 执行：
+
+```bash
+gcloud compute firewall-rules create allow-iap-ssh \
+  --direction=INGRESS \
+  --priority=1000 \
+  --network=default \
+  --action=ALLOW \
+  --rules=tcp:22 \
+  --source-ranges=35.235.240.0/20 && \
+gcloud compute firewall-rules delete default-allow-ssh --quiet && \
+gcloud compute firewall-rules list \
+  --format="table(name,direction,sourceRanges.list(),allowed[].map().firewall_rule().list())"
+```
+
+* `35.235.240.0/20` 是 Google Cloud 官方的 Identity-Aware Proxy（IAP）TCP 转发网段。删掉 `default-allow-ssh` 后，公网对 `<YOUR_VPS_IP>:22` 的扫描会被 VPC 防火墙直接丢弃，但你在 GCP 控制台点击 VM 右侧的 **SSH** 按钮仍可应急登录。
+
+#### 步骤 E：停用已冗余的 `fail2ban` 并验证监控日报
+
+公网 22 端口关闭后，原仅监控 `sshd` 的 `fail2ban` 已无用武之地，停用可回收约 `~20 MiB` 内存；同时 3.6 节的 `/usr/local/bin/vps-daily-report.sh` 已包含 `tailscale:$(svc_state tailscaled)` 健康巡检：
+
+```bash
+ssh gcp '
+sudo systemctl disable --now fail2ban
+systemctl is-active fail2ban || true
+free -h
+sudo /usr/local/bin/vps-daily-report.sh --dry-run
+'
+```
+
+*(最后别忘了删除本机不再需要的临时密钥文件 `~/Documents/tmp-tailscale-key.txt`。)*
 
 ---
 
@@ -1326,9 +1450,9 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 
 ---
 
-## 六、实战踩坑与排错全记录（9 个核心坑）
+## 六、实战踩坑与排错全记录（10 个核心坑）
 
-以下是整个搭建过程中**真实踩过并彻底定位解决**的 9 个高价值坑，强烈建议提前规避：
+以下是整个搭建过程中**真实踩过并彻底定位解决**的 10 个高价值坑，强烈建议提前规避：
 
 ### 坑 1：切换 Cloudflare NS 前未关 DNSSEC，导致全网 `SERVFAIL` 与注册商死锁
 * **现象**：在域名商把 NS 改成 Cloudflare 后，Cloudflare 长时间停留在 Pending 且拒绝签发 Origin CA 证书（报错 `This zone is either not part of your account`）；用 `1.1.1.1` / `8.8.8.8` 查询域名全部返回 `SERVFAIL`；同时原注册商的 DNSSEC 界面提示“等待 NS 传播完成”而锁定无法关闭。
@@ -1383,6 +1507,13 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 * **根因**：Linux 版 `tailscaled` 以 `root` 身份将收到的文件暂存在 `/var/lib/tailscale/files/` 收件箱中，不会自动移动到用户下载目录，且默认未授权普通用户操作。
 * **解法**：执行一次 `sudo tailscale set --operator=$USER` 授权当前用户，再按 [4.4 节](#44-配置-taildrop-双向文件互传自动收件--免-sudo-推送) 启用用户级 `systemd` 服务 `tailscale file get --loop --conflict=rename`，即可实现自动落盘、正确属主与免 `sudo` 反向推送。
 
+### 坑 10：Clash Verge 开启 TUN 后，在本机用裸 `socket.connect()` / `nc -vz` 测试已封堵的公网 `22` 端口出现“假连通”
+* **现象**：明明已在 GCP 防火墙删除了 `default-allow-ssh`，但开启 Clash Verge TUN 的 Linux 本机执行 Python `socket.connect(("<YOUR_VPS_IP>", 22))` 或 `nc -vz <YOUR_VPS_IP> 22` 依然瞬间返回连接成功，容易误以为防火墙没生效。
+* **根因**：Clash Verge（Mihomo）的 TUN 协议栈会**先在本地拦截并立即回复 TCP SYN-ACK**，随后再异步向远端或代理节点建连；即使远端端口被防火墙丢包，本机应用层的 `connect()` 也已经返回成功。
+* **解法**：验收端口封堵时不要只测 TCP `connect()`，必须**等待应用层握手/Banner** 或从 VPS 自身访问公网 IP：
+  * 本机执行 `ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=4 -o BatchMode=yes <USER>@<YOUR_VPS_IP>`，期望报 **`Connection timed out during banner exchange`**；
+  * 或在 VPS 内用 Python 对自身公网 IP `<YOUR_VPS_IP>:22` 建连，直接确认 `TimeoutError: timed out`。
+
 ---
 
 ## 七、全链路验收清单
@@ -1391,9 +1522,10 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 
 1. **VPS 服务与资源健康**：
    ```bash
-   ssh gcp 'systemctl is-active sing-box caddy memos zotero-webdav vnstat && free -h && sudo ss -tulpn | grep -E ":(22|443|8443|5230|5240)"'
+   ssh -O exit gcp 2>/dev/null || true
+   ssh gcp 'echo "SSH_CONNECTION=$SSH_CONNECTION" && systemctl is-active sing-box caddy memos zotero-webdav vnstat tailscaled && (systemctl is-active fail2ban || true) && grep -v "^#" /etc/resolv.conf | grep -v "^$" && free -h && sudo /usr/local/bin/vps-daily-report.sh --dry-run'
    ```
-   期望：5 个服务全部 `active`，已用内存约 `380–420 MiB`，公网仅监听 `22` / `443` / `8443`。
+   期望：全新 `ssh gcp` 走 Tailscale 隧道（`100.x -> 100.y 22`）；6 个核心服务全部 `active`、`fail2ban` 为 `inactive`；`/etc/resolv.conf` 仍为 `169.254.169.254`；已用内存约 `450–490 MiB`；日报预览中 `sing-box`、`caddy`、`memos`、`webdav`、`tailscale` 全部 `✅`。
 2. **公网严格 HTTPS 验收（不加 `-k`）**：
    ```bash
    curl -sS -I https://notes.example.com/ | head -n 5
@@ -1408,12 +1540,13 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
    curl -sS -X PUT -u "zotero:<YOUR_WEBDAV_PASSWORD>" --data "ok" -o /dev/null -w "PUT %{http_code}\n" https://dav.example.com/zotero/.test.txt
    curl -sS -X DELETE -u "zotero:<YOUR_WEBDAV_PASSWORD>" -o /dev/null -w "DELETE %{http_code}\n" https://dav.example.com/zotero/.test.txt
    ```
-4. **GCP 防火墙隔离验收**：
+4. **GCP 防火墙隔离与公网 `22` 封堵验收**：
    * 从非 Cloudflare IP 直接请求 `https://<YOUR_VPS_IP>/` 必须超时被拦（`443` 仅允许 Cloudflare 回源）；
+   * 直连公网 SSH `ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=4 <USER>@<YOUR_VPS_IP>` 必须超时（`Connection timed out during banner exchange`），且 VPS 内测试 `<YOUR_VPS_IP>:22` 超时被拦；GCP 仅保留 `allow-iap-ssh`（`35.235.240.0/20`）作控制台网页应急救援；
    * 旧端口（如 `24443`、`54321`）超时不可达，`8443` 正常连通。
 5. **桌面端代理与 Tailscale 共存验收**：
    * Clash Verge 中 `VPS-直连` 与 `VPS-经机场中转` 测速均正常，且访问 `https://api.ipify.org` 出口均为 `<YOUR_VPS_IP>`；
-   * `tailscale status` 在线、`tailscale netcheck` 探测到真实本地 IP 且 `/etc/resolv.conf` 未被篡改。
+   * `tailscale status` 可见本机与 `gcp-vps` 均在线（Tailscale 后台均已 `Expiry disabled`）、`tailscale netcheck` 探测到真实本地 IP 且本机 `/etc/resolv.conf` 未被篡改。
 6. **移动端双栈融合验收**：
    * 手机/平板仅开启 `sing-box`（不开官方 Tailscale App），同时验证：访问外网正常、国内直连正常、`tailscale status` 可见移动设备、Moonlight 可通过 `<YOUR_PC_TAILSCALE_IP>` 串流电脑。
 7. **Taildrop 双向文件互传验收**：
@@ -1424,9 +1557,8 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 
 ## 八、远期扩展路线图
 
-在当前 1C1G 仍有 `~550 MiB` 充裕物理内存的前提下，未来可按需低成本扩展：
+在当前 1C1G（已接入 VPS Tailscale 并停用 `fail2ban`）仍有 `~470–510 MiB` 充裕物理可用内存的前提下，未来可按需低成本扩展：
 
-1. **彻底收口公网 SSH（零爆破面）**：让 VPS 本身也加入 Tailscale（约 `~25–35 MiB` 内存），本地 `~/.ssh/config` 把 `HostName` 改为 VPS 的 Tailscale IP，然后在 GCP 防火墙关掉公网 `tcp:22`。
-2. **内网穿透与公网反代（Rathole）**：需要把家里高性能主力机的 Web/开发服务通过公网子域名（如 `dev.example.com`）暴露出来时，在 VPS 上部署 Rust 编写的 **Rathole**（仅占 `~5–15 MiB` 内存，比 FRP 更轻），由 Caddy 统一反代并按需配置 Cloudflare（注意大流量业务不要套橙云以防触发 Carrier Peering 计费）。
-3. **真实公网网络沙盒**：使用独立灰云子域名（如 `lab.example.com`）+ 临时高位端口或按需启停的 Docker 隔离容器做公网协议实验，避免改动宿主机 443/8443 主力业务与防火墙。
-4. **免 Tailscale 临时远程协助（CrossDesk，低优先级备选）**：日常自己设备用 `Sunshine + Moonlight + Tailscale` 已完全足够；仅当需要临时协助他人或从无 Tailscale 环境的公共电脑远程时，再按需启停 `crossdesk-server + Coturn`。
+1. **内网穿透与公网反代（Rathole）**：需要把家里高性能主力机的 Web/开发服务通过公网子域名（如 `dev.example.com`）暴露出来时，在 VPS 上部署 Rust 编写的 **Rathole**（仅占 `~5–15 MiB` 内存，比 FRP 更轻），由 Caddy 统一反代并按需配置 Cloudflare（注意大流量业务不要套橙云以防触发 Carrier Peering 计费）。
+2. **真实公网网络沙盒**：使用独立灰云子域名（如 `lab.example.com`）+ 临时高位端口或按需启停的 Docker 隔离容器做公网协议实验，避免改动宿主机 443/8443 主力业务与防火墙。
+3. **免 Tailscale 临时远程协助（CrossDesk，低优先级备选）**：日常自己设备用 `Sunshine + Moonlight + Tailscale` 已完全足够；仅当需要临时协助他人或从无 Tailscale 环境的公共电脑远程时，再按需启停 `crossdesk-server + Coturn`。
