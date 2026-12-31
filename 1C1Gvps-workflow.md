@@ -20,15 +20,15 @@
    - [GCP VPC 防火墙精细收敛](#24-gcp-vpc-防火墙精细收敛)
    - [本地 SSH 免密登录与主机加固](#25-本地-ssh-免密登录与主机加固)
 3. [VPS 服务端常驻服务详解与部署](#三vps-服务端常驻服务详解与部署)
-   - [基础准备与系统日志瘦身](#31-基础准备与系统日志瘦身)
-   - [服务 1：sing-box（VLESS + Reality 代理，端口 8443）](#32-服务-1sing-boxvless--reality-代理端口-8443)
+   - [基础准备、日志瘦身与内核网络调优（BBR）](#31-基础准备日志瘦身与内核网络调优bbr)
+   - [服务 1：sing-box（VLESS Reality + Hysteria 2 双协议代理，端口 8443）](#32-服务-1sing-boxvless-reality--hysteria-2-双协议代理端口-8443)
    - [服务 2：Caddy（端口 443 统一 HTTPS 反向代理）](#33-服务-2caddy端口-443-统一-https-反向代理)
    - [服务 3：Memos（带数学公式的碎片化笔记、轻量书签与临时文件中转）](#34-服务-3memos带数学公式的碎片化笔记轻量书签与临时文件中转)
    - [服务 4：dufs（Zotero WebDAV 附件同步服务）](#35-服务-4dufszotero-webdav-附件同步服务)
    - [服务 5：vnstat + Shell + Cron + Telegram（流量与健康监控告警）](#36-服务-5vnstat--shell--cron--telegram流量与健康监控告警)
    - [服务 6：Tailscale（VPS 私有隧道管理面、收口公网 22 与停用 fail2ban）](#37-服务-6tailscalevps-私有隧道管理面收口公网-22-与停用-fail2ban)
 4. [桌面端配置：Linux + Clash Verge Rev + Tailscale](#四桌面端配置linux--clash-verge-rev--tailscale)
-   - [Clash Verge Rev 注入自建 VPS（直连 + 机场中转双模式）](#41-clash-verge-rev-注入自建-vps直连--机场中转双模式)
+   - [Clash Verge Rev 注入自建 VPS（Reality + Hysteria 2 弱网多模式）](#41-clash-verge-rev-注入自建-vpsreality--hysteria-2-弱网多模式)
    - [Clash Verge Rev 与 Tailscale 三层防冲突规则](#42-clash-verge-rev-与-tailscale-三层防冲突规则)
    - [Debian / Linux 本机安装并启动 Tailscale](#43-debian--linux-本机安装并启动-tailscale)
    - [配置 Taildrop 双向文件互传（自动收件 + 免 sudo 推送）](#44-配置-taildrop-双向文件互传自动收件--免-sudo-推送)
@@ -37,7 +37,7 @@
    - [完整移动端 sing-box 配置模板与 VLESS 分享链接](#52-完整移动端-sing-box-配置模板与-vless-分享链接)
    - [手机/平板导入后的必做设置与 Moonlight 串流](#53-手机平板导入后的必做设置与-moonlight-串流)
    - [手机端 sing-box 使用 Taildrop 双向互传文件](#54-手机端-sing-box-使用-taildrop-双向互传文件)
-6. [实战踩坑与排错全记录（10 个核心坑）](#六实战踩坑与排错全记录10-个核心坑)
+6. [实战踩坑与排错全记录（11 个核心坑）](#六实战踩坑与排错全记录11-个核心坑)
 7. [全链路验收清单](#七全链路验收清单)
 8. [远期扩展路线图](#八远期扩展路线图)
    - [家庭内网服务公网反代（VPS Tailscale + Caddy，取代 Rathole）](#81-家庭内网服务公网反代vps-tailscale--caddy取代-rathole)
@@ -93,16 +93,16 @@ flowchart LR
 
     subgraph VPS["GCP 1C1G VPS (Standard Tier 200 GiB/月免费出站)"]
         CADDY["Caddy :443 (仅允许 CF 15个IP段)"]
-        SB_S["sing-box :8443 (VLESS Reality)"]
+        SB_S["sing-box :8443 (VLESS Reality TCP + Hysteria 2 UDP)"]
         TS_S["tailscaled (--accept-dns=false) -> sshd :22"]
         MEMOS["Memos 127.0.0.1:5230"]
         DUFS["dufs WebDAV 127.0.0.1:5240"]
         VN["vnstat + Cron -> Telegram"]
     end
 
-    CV -->|"直连 <YOUR_VPS_IP>:8443"| SB_S
+    CV -->|"直连 <YOUR_VPS_IP>:8443 (Reality TCP / Hy2 UDP)"| SB_S
     CV -->|"晚高峰经机场前置 -> vps.example.com:8443"| SB_S
-    SB_M -->|"外网流量 -> <YOUR_VPS_IP>:8443"| SB_S
+    SB_M -->|"外网流量 -> <YOUR_VPS_IP>:8443 (Hy2 / Reality)"| SB_S
     ML --> SB_M
     SB_M <-->|"Tailscale P2P UDP 打洞直连 (不走 VPS 流量)"| TSL
     TSL -->|"Tailscale 私有隧道 SSH (公网 22 已关闭)"| TS_S
@@ -120,7 +120,7 @@ flowchart LR
 | **SSH** | `0.0.0.0:22` | **仅经 Tailscale 私有隧道**（禁密码、禁 root，公网直连已关闭） | Tailscale IP `<YOUR_VPS_TS_IP>` | **删除 `default-allow-ssh`**，仅放行 GCP IAP（`35.235.240.0/20 -> tcp:22`）作控制台网页应急救援 |
 | **tailscaled** | WireGuard 隧道 | 私有 Tailnet（`gcp-vps` 节点） | — | 无需公网入站规则（自动打洞 / DERP） |
 | **Caddy** | `*:443` | 仅经 Cloudflare 回源 | `notes.example.com`（橙云）<br>`dav.example.com`（橙云） | **仅放行 Cloudflare 官方 15 个 IPv4 网段**访问 `tcp:443` |
-| **sing-box** | `*:8443` | VLESS + Reality 直连 / 机场中转 | `vps.example.com`（灰云）或裸 IP | 放行 `tcp:8443`（`0.0.0.0/0`） |
+| **sing-box** | `*:8443`（TCP + UDP） | VLESS Reality 直连 / 机场中转 + Hysteria 2 弱网直连 | `vps.example.com`（灰云）或裸 IP | 放行 `tcp:8443` 与 `udp:8443`（`0.0.0.0/0`） |
 | **Memos** | `127.0.0.1:5230` | 仅本机回环，由 Caddy 反代 | `https://notes.example.com` | 不对外开放 |
 | **dufs WebDAV** | `127.0.0.1:5240` | 仅本机回环，由 Caddy 反代 | `https://dav.example.com/zotero/` | 不对外开放 |
 | **vnstatd** | 本地守护进程 | 无网络监听 | — | — |
@@ -223,7 +223,7 @@ GCP 免费层 `e2-micro`（美西俄勒冈 `us-west1` 等符合条件的区域�
 
 核心思路：**最小暴露面 + 防恶意扫 IP 刷流量**。
 * **`tcp:443`**：只允许 Cloudflare 官方公布的 15 个 IPv4 回源网段访问。任何非 Cloudflare IP 直接扫描你的 VPS 443 端口时，数据包在进入 VPS 网卡前就会被 GCP VPC 防火墙直接丢弃——**不打到 Caddy，也不产生任何出站流量费用**。
-* **`tcp:8443`**：放行 `0.0.0.0/0` 给 `sing-box`（VLESS Reality 对未授权探测默认伪装回落，抗探测能力强）。
+* **`tcp:8443` & `udp:8443`**：放行 `0.0.0.0/0` 给 `sing-box`——`tcp:8443` 承载 VLESS Reality（抗探测、兼容机场中转），`udp:8443` 承载 Hysteria 2（QUIC/UDP，专治跨海高丢包与弱 Wi-Fi 抖动，未授权探测返回 `403 Forbidden`）。建议拆成两条独立规则（`allow-singbox-8443` 与 `allow-singbox-hy2-8443`），便于独立开关与回滚。
 * **`tcp:22`**：初期初始化阶段可暂保留 `default-allow-ssh`；待第 [3.7 节](#37-服务-6tailscalevps-私有隧道管理面收口公网-22-与停用-fail2ban) 将 VPS 接入 Tailscale 并验通私有 SSH 后，再替换为仅放行 GCP IAP（`35.235.240.0/20`）的 `allow-iap-ssh` 并删除 `default-allow-ssh`。
 * **旧端口**：彻底删除历史面板端口规则（如 `54321`、`2096`）。
 
@@ -243,13 +243,21 @@ gcloud compute firewall-rules create allow-https-443 \
   --rules=tcp:443 \
   --source-ranges="$CF_IPS"
 
-# 3. 放行 sing-box 使用的 8443 端口
+# 3. 放行 sing-box 使用的 8443 端口（TCP 给 VLESS Reality，UDP 给 Hysteria 2）
 gcloud compute firewall-rules create allow-singbox-8443 \
   --direction=INGRESS \
   --priority=1000 \
   --network=default \
   --action=ALLOW \
   --rules=tcp:8443 \
+  --source-ranges=0.0.0.0/0
+
+gcloud compute firewall-rules create allow-singbox-hy2-8443 \
+  --direction=INGRESS \
+  --priority=1000 \
+  --network=default \
+  --action=ALLOW \
+  --rules=udp:8443 \
   --source-ranges=0.0.0.0/0
 
 # 4. 如曾开过 3x-ui 面板或其他遗留端口，删除之
@@ -305,9 +313,9 @@ gcloud compute firewall-rules list \
 
 ## 三、VPS 服务端常驻服务详解与部署
 
-### 3.1 基础准备与系统日志瘦身
+### 3.1 基础准备、日志瘦身与内核网络调优（BBR）
 
-先安装基础工具与 `vnstat`，并限制 `systemd-journald` 体积，防止日志吃掉过多 RAM 与磁盘：
+先安装基础工具与 `vnstat`，限制 `systemd-journald` 体积防止日志吃掉过多 RAM 与磁盘，并**务必启用内核 TCP BBR + `fq` 队列与大 Socket 缓冲区**——GCP Debian 默认使用 `cubic` + 208 KB Socket 缓冲区，在跨太平洋 ~220 ms 高延迟与晚高峰丢包链路下吞吐会严重塌缩（详见第六章[坑 11](#坑-11晚高峰跨海高丢包1722叠加默认-tcp-cubic导致直连吞吐塌缩至十几-kbs)），且 Hysteria 2 / QUIC 也需要较大的 UDP 内核缓冲区：
 
 ```bash
 # 安装基础依赖与流量统计守护进程
@@ -324,6 +332,30 @@ EOF
 sudo systemctl restart systemd-journald
 sudo journalctl --vacuum-size=50M
 
+# 持久化加载 BBR 与 FQ 模块并调优 TCP/UDP 缓冲区（重启不失效）
+printf "tcp_bbr\nsch_fq\n" | sudo tee /etc/modules-load.d/bbr.conf >/dev/null
+sudo tee /etc/sysctl.d/99-proxy-tuning.conf >/dev/null << 'EOF'
+# Enable TCP BBR + Fair Queue (FQ) for high-RTT / lossy cross-border links
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# Enlarge socket buffers for high-BDP TCP and QUIC/Hysteria 2 (UDP)
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.netdev_max_backlog = 4096
+
+# Enable MTU probing and disable slow start after idle for interactive responsiveness
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+EOF
+sudo modprobe tcp_bbr sch_fq
+sudo /sbin/sysctl --system >/dev/null
+cat /proc/sys/net/core/default_qdisc /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/core/rmem_max
+
 # 若之前安装过 3x-ui，备份数据后停用并取消自启（释放 ~135 MiB 内存与 443 端口）
 # sudo mkdir -p /root/backup-xui
 # sudo cp -a /etc/x-ui/x-ui.db /usr/local/x-ui/bin/config.json /root/backup-xui/ 2>/dev/null || true
@@ -332,15 +364,17 @@ sudo journalctl --vacuum-size=50M
 
 ---
 
-### 3.2 服务 1：`sing-box`（VLESS + Reality 代理，端口 `8443`）
+### 3.2 服务 1：`sing-box`（VLESS Reality + Hysteria 2 双协议代理，端口 `8443`）
 
 * **它是做什么的？**
-  新一代高性能通用代理内核（Go 单二进制，本架构实测常驻仅 `~15 MiB` 内存）。这里用作服务端，提供 **VLESS + XTLS Vision + Reality** 加密代理，同时供桌面端 Clash Verge（直连或经机场中转）以及移动端 `sing-box` 直连。
-* **为什么选 `8443` 端口？**
+  新一代高性能通用代理内核（Go 单二进制，本架构实测常驻仅 `~15–30 MiB` 内存，官方 `.deb` 已内置 `with_quic` 编译标签）。本方案在**同一个 `sing-box` 进程内同时挂载两个入站（零额外内存开销）**，优势互补：
+  1. **`vless-reality-8443`（TCP `8443`）**：VLESS + XTLS Vision + Reality，抗主动探测能力极强、不受运营商 UDP QoS 影响，且兼容机场中转（`VPS-经机场中转`）。
+  2. **`hysteria2-8443`（UDP `8443`）**：基于 QUIC 的弱网加速协议，专治**跨海晚高峰高丢包（实测 17%–22%）与弱 Wi-Fi 波动**。同一服务端同时支持客户端两种模式：填写克制上下行带宽（如 `20/50 Mbps`）时启用 Brutal 抗丢包发包；省略上下行带宽时自动退化为温和的 **QUIC + BBR**，进退自如。
+* **为什么复用 `8443`（TCP + UDP）端口？**
   * `443` 留给 Caddy 独占，彻底避免端口分流与证书耦合；
-  * 避免使用冷门高位端口（如 `24443`），因为很多机场的出站防火墙会封禁非标准端口，而 `8443` 是各地区机场普遍放行的标准 HTTPS 备选端口（详见第六章踩坑 #2）。
+  * `tcp:8443` 与 `udp:8443` 在 Linux 内核与 `sing-box` 中完全隔离互不冲突，且 `8443` 是各地区机场普遍放行的标准 HTTPS 备选端口（详见第六章踩坑 #2）。
 
-#### 安装与生成密钥
+#### 安装、生成密钥与准备 Hysteria 2 证书
 
 ```bash
 # 安装官方 sing-box .deb 包（会自动创建 sing-box 用户与 systemd 服务）
@@ -349,15 +383,32 @@ SB_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest 
 curl -fsSL "$SB_URL" -o /tmp/sing-box.deb
 sudo dpkg -i /tmp/sing-box.deb && rm -f /tmp/sing-box.deb
 
-# 生成全新的 UUID、Reality 密钥对与 Short ID（妥善记录输出供客户端使用）
+# 生成 VLESS Reality 凭据（UUID、Reality 密钥对与 Short ID）
 sing-box generate uuid
 sing-box generate reality-keypair
 sing-box generate rand --hex 8
+
+# 生成 Hysteria 2 独立随机密码（32 位字母数字，勿与 UUID 或 WebDAV 密码复用）
+openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 32; echo
+
+# 复用第 2.3 节签发的 15 年 Cloudflare Origin CA 证书（*.example.com）给 Hysteria 2
+# 将 Origin Certificate 写入 /etc/sing-box/certs/origin.pem，Private Key 写入 /etc/sing-box/certs/origin.key
+# （若已先完成 3.3 节，也可直接从 /etc/caddy/certs/ 复制一份给 sing-box 独立持权）
+sudo mkdir -p /etc/sing-box/certs
+# sudo cp /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key /etc/sing-box/certs/
+sudo chown -R root:sing-box /etc/sing-box/certs
+sudo chmod 750 /etc/sing-box/certs
+sudo chmod 640 /etc/sing-box/certs/origin.pem /etc/sing-box/certs/origin.key
+
+# 计算证书 SHA-256 指纹（用于 Mihomo 客户端 fingerprint 证书钉扎，避免裸 skip-cert-verify 风险）
+sudo openssl x509 -in /etc/sing-box/certs/origin.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
 ```
 
 #### 服务端配置文件 `/etc/sing-box/config.json`
 
-> **关键细节**：GCP 免费层 VM 通常**没有外网 IPv6**，因此服务端必须显式配置 `"dns": { "strategy": "ipv4_only" }` 与 `"default_domain_resolver": "local"`，防止服务端解析出不可达的 IPv6 地址导致连接失败。
+> **关键细节**：
+> 1. GCP 免费层 VM 通常**没有外网 IPv6**，因此服务端必须显式配置 `"dns": { "strategy": "ipv4_only" }` 与 `"default_domain_resolver": "local"`，防止服务端解析出不可达的 IPv6 地址导致连接失败；
+> 2. Hysteria 2 入站设置服务端硬上限 `up_mbps: 100` / `down_mbps: 100` 防止单客户端异常打满流量，并将 `masquerade` 设为本地静态 `403 Forbidden`（与 Caddy 443 未知域名行为一致，避免反代外站被扫描器刷 GCP 出站流量）。
 
 ```json
 {
@@ -402,6 +453,34 @@ sing-box generate rand --hex 8
           ]
         }
       }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hysteria2-8443",
+      "listen": "::",
+      "listen_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 100,
+      "users": [
+        {
+          "name": "main",
+          "password": "<YOUR_HY2_PASSWORD>"
+        }
+      ],
+      "masquerade": {
+        "type": "string",
+        "status_code": 403,
+        "headers": {
+          "Content-Type": "text/plain"
+        },
+        "content": "403 Forbidden"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "vps.example.com",
+        "certificate_path": "/etc/sing-box/certs/origin.pem",
+        "key_path": "/etc/sing-box/certs/origin.key"
+      }
     }
   ],
   "outbounds": [
@@ -430,7 +509,8 @@ sudo chown -R sing-box:sing-box /etc/sing-box
 sudo chmod 640 /etc/sing-box/config.json
 sudo sing-box check -c /etc/sing-box/config.json
 sudo systemctl enable --now sing-box
-sudo ss -tulpn | grep sing-box
+sudo ss -tulpn | grep 8443
+# 期望同时看到 tcp LISTEN *:8443 与 udp UNCONN *:8443
 ```
 
 ---
@@ -899,23 +979,30 @@ sudo /usr/local/bin/vps-daily-report.sh --dry-run
 
 ## 四、桌面端配置：Linux + Clash Verge Rev + Tailscale
 
-### 4.1 Clash Verge Rev 注入自建 VPS（直连 + 机场中转双模式）
+### 4.1 Clash Verge Rev 注入自建 VPS（Reality + Hysteria 2 弱网多模式）
 
-许多场景下我们需要“纯净住宅/自建 VPS 出口 IP”（例如访问对 IP 纯净度敏感的域名注册商、AI 平台等），但晚高峰直连美西线路可能抖动。利用 Mihomo 的 `dialer-proxy` 链式代理能力，可以在机场订阅里通过 **Profile Script** 自动注入两个节点：
-1. **`VPS-直连`**：直连 `<YOUR_VPS_IP>:8443`（不消耗机场流量，零 DNS 依赖）。
-2. **`VPS-经机场中转`**：经由前置机场分组（如 `🔀机场中转前置`）拨号连接 `vps.example.com:8443`（**用自有灰云域名而非裸 IP**，完美兼容拦截裸 IP 出站的机场节点！实测晚高峰延迟甚至比直连更低）。
+许多场景下我们需要“纯净住宅/自建 VPS 出口 IP”（例如访问对 IP 纯净度敏感的域名注册商、AI 平台等），但晚高峰直连美西 Standard Tier 线路可能出现高丢包与抖动。利用 Mihomo 的多协议与 `dialer-proxy` 链式代理能力，可以在机场订阅里通过 **Profile Script** 一次性自动注入 **4 个自建节点**，按场景一键切换：
+1. **`VPS-直连-Hy2(弱网)`**：Hysteria 2（UDP/QUIC + Brutal `20/50 Mbps` 温和上限），**晚高峰跨海高丢包与弱 Wi-Fi 首选**（不消耗机场流量，克制带宽避免浪费 GCP 200 GiB 免费出站，并用 `fingerprint` 钉扎 15 年 Origin CA 证书 SHA-256）。
+2. **`VPS-直连-Hy2(BBR)`**：Hysteria 2（省略 `up`/`down` 自动协商 QUIC + BBR），当运营商对 Brutal 发包较敏感时的温和无损替代。
+3. **`VPS-直连`**：VLESS + Vision + Reality（TCP `8443` 裸 IP 直连，抗探测最强，UDP 受限网络下的全天候压舱石）。
+4. **`VPS-经机场中转`**：经由前置机场分组（`🔀机场中转前置`）拨号连接 `vps.example.com:8443`（**用自有灰云域名而非裸 IP**，完美兼容拦截裸 IP 出站的机场节点）。
 
 在 Clash Verge Rev 对应订阅的 **扩展脚本（Profile Script）** 中写入：
 
 ```javascript
-// 注入自建 VPS 的双模式节点：
-// 1. VPS-直连: 直连 <YOUR_VPS_IP>:8443
-// 2. VPS-经机场中转: 通过前置机场组中转连接 vps.example.com:8443（纯净落地 IP + 机场优质线路）
+// 注入自建 VPS 的四模式节点：
+// 1. VPS-直连-Hy2(弱网): Hysteria 2 (UDP/QUIC + Brutal 20/50 Mbps，抗跨海与弱 Wi-Fi 丢包)
+// 2. VPS-直连-Hy2(BBR): Hysteria 2 (UDP/QUIC + BBR，温和拥塞控制备选)
+// 3. VPS-直连: VLESS + Vision + Reality 直连 <YOUR_VPS_IP>:8443
+// 4. VPS-经机场中转: 通过前置机场组中转连接 vps.example.com:8443（纯净落地 IP + 机场线路）
 
 function main(config, profileName) {
   const RELAY_GROUP = "🔀机场中转前置";
   const VPS_DIRECT = "VPS-直连";
   const VPS_RELAY = "VPS-经机场中转";
+  const VPS_HY2_WEAK = "VPS-直连-Hy2(弱网)";
+  const VPS_HY2_BBR = "VPS-直连-Hy2(BBR)";
+  const INJECTED_NAMES = [VPS_HY2_WEAK, VPS_HY2_BBR, VPS_DIRECT, VPS_RELAY];
 
   const vpsBase = {
     server: "<YOUR_VPS_IP>",
@@ -936,6 +1023,18 @@ function main(config, profileName) {
     udp: true,
   };
 
+  const vpsHy2Base = {
+    server: "<YOUR_VPS_IP>",
+    port: 8443,
+    type: "hysteria2",
+    password: "<YOUR_HY2_PASSWORD>",
+    sni: "vps.example.com",
+    "skip-cert-verify": true,
+    fingerprint: "<YOUR_ORIGIN_CERT_SHA256>",
+    alpn: ["h3"],
+    udp: true,
+  };
+
   if (!Array.isArray(config.proxies)) config.proxies = [];
   if (!Array.isArray(config["proxy-groups"])) config["proxy-groups"] = [];
 
@@ -944,8 +1043,7 @@ function main(config, profileName) {
     .filter(function (name) {
       return (
         name &&
-        name !== VPS_DIRECT &&
-        name !== VPS_RELAY &&
+        INJECTED_NAMES.indexOf(name) === -1 &&
         name.indexOf("剩余流量") === -1 &&
         name.indexOf("距离下次重置") === -1 &&
         name.indexOf("套餐到期") === -1
@@ -953,7 +1051,7 @@ function main(config, profileName) {
     });
 
   config.proxies = config.proxies.filter(function (p) {
-    return p && p.name !== VPS_DIRECT && p.name !== VPS_RELAY;
+    return p && INJECTED_NAMES.indexOf(p.name) === -1;
   });
 
   const vpsDirectProxy = Object.assign({ name: VPS_DIRECT }, vpsBase);
@@ -963,8 +1061,13 @@ function main(config, profileName) {
     server: "vps.example.com",
     "dialer-proxy": RELAY_GROUP,
   });
+  const vpsHy2WeakProxy = Object.assign(
+    { name: VPS_HY2_WEAK, up: "20 Mbps", down: "50 Mbps" },
+    vpsHy2Base
+  );
+  const vpsHy2BbrProxy = Object.assign({ name: VPS_HY2_BBR }, vpsHy2Base);
 
-  config.proxies.unshift(vpsDirectProxy, vpsRelayProxy);
+  config.proxies.unshift(vpsHy2WeakProxy, vpsHy2BbrProxy, vpsDirectProxy, vpsRelayProxy);
 
   const existingGroupNames = config["proxy-groups"].map(function (g) {
     return g && g.name;
@@ -977,15 +1080,15 @@ function main(config, profileName) {
     return g && g.name !== RELAY_GROUP;
   });
 
-  // 将自建双节点置顶到主选择组（按你的订阅实际分组名调整）
+  // 将自建多模式节点置顶到主选择组（按你的订阅实际分组名调整）
   const targetGroups = ["🚀节点选择", "🤖AI网站", "🎬媒体解锁", "🐟漏网之鱼"];
   for (var i = 0; i < config["proxy-groups"].length; i++) {
     var group = config["proxy-groups"][i];
     if (group && targetGroups.indexOf(group.name) !== -1 && Array.isArray(group.proxies)) {
       var filtered = group.proxies.filter(function (n) {
-        return n !== VPS_DIRECT && n !== VPS_RELAY;
+        return INJECTED_NAMES.indexOf(n) === -1;
       });
-      group.proxies = [VPS_DIRECT, VPS_RELAY].concat(filtered);
+      group.proxies = [VPS_HY2_WEAK, VPS_HY2_BBR, VPS_DIRECT, VPS_RELAY].concat(filtered);
     }
   }
 
@@ -1007,7 +1110,7 @@ function main(config, profileName) {
 }
 ```
 
-> **提示**：如果你想在 Clash Verge 中单独保留一份不依赖机场的自建 VPS 兜底配置，**建议直接新建 `Local`（本地）类型的 Profile**，用 Mihomo 原生 `GEOSITE,private / cn / geolocation-!cn` + `GEOIP,CN` 规则几十行即可搞定分流（全局 `Script.js` 会自动为其注入系统 DNS 和 Tailscale 防冲突规则），避免依赖第三方在线订阅转换短链导致自动更新覆写旧参数。
+> **提示**：如果你想在 Clash Verge 中单独保留一份不依赖机场的自建 VPS 兜底配置，**建议直接新建 `Local`（本地）类型的 Profile**，把上述 `VPS-Hy2(弱网)`、`VPS-Hy2(BBR)` 与 `VPS-Reality` 并列放进 `proxies`，再配合 Mihomo 原生 `GEOSITE,private / cn / geolocation-!cn` + `GEOIP,CN` 规则几十行即可搞定分流（全局 `Script.js` 会自动为其注入系统 DNS 和 Tailscale 防冲突规则），避免依赖第三方在线订阅转换短链导致自动更新覆写旧参数。
 
 ---
 
@@ -1102,12 +1205,12 @@ function main(config, profileName) {
 }
 ```
 
-同时建议在 Clash Verge 的基础配置 `~/.local/share/io.github.clash-verge-rev.clash-verge-rev/config.yaml` 的 `tun:` 段中也同步写上这两项，确保在 GUI 里随时开关 TUN 模式都能继承排除项：
+同时建议在 Clash Verge 的基础配置 `~/.local/share/io.github.clash-verge-rev.clash-verge-rev/config.yaml` 的 `tun:` 段中也同步写上这两项，并将 `stack` 设为 **`mixed`**（TCP 走内核协议栈、UDP 走用户态，比纯用户态 `gvisor` 延迟更低、CPU 更省），确保在 GUI 里随时开关 TUN 模式都能继承排除项：
 
 ```yaml
 tun:
   enable: false
-  stack: gvisor
+  stack: mixed
   auto-route: true
   strict-route: false
   auto-detect-interface: true
@@ -1118,6 +1221,14 @@ tun:
   - fd7a:115c:a1e0::/48
   exclude-interface:
   - tailscale0
+```
+
+*(可选顺手优化)* Linux 本机桌面也建议一并开启 `BBR + fq` 改善上行 TCP 抗抖动能力：
+
+```bash
+printf "tcp_bbr\nsch_fq\n" | sudo tee /etc/modules-load.d/bbr.conf >/dev/null && \
+printf "net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n" | sudo tee /etc/sysctl.d/99-bbr.conf >/dev/null && \
+sudo modprobe tcp_bbr sch_fq && sudo sysctl --system >/dev/null
 ```
 
 ---
@@ -1252,7 +1363,7 @@ Android 系统同一时间只允许**一个 VPN 服务**运行：如果同时装
         "tag": "dns-remote",
         "type": "https",
         "server": "1.1.1.1",
-        "detour": "VPS-直连"
+        "detour": "proxy"
       },
       {
         "tag": "dns-direct",
@@ -1316,10 +1427,44 @@ Android 系统同一时间只允许**一个 VPN 服务**运行：如果同时装
       "type": "selector",
       "tag": "proxy",
       "outbounds": [
+        "VPS-直连-Hy2(弱网)",
+        "VPS-直连-Hy2(BBR)",
         "VPS-直连",
         "direct"
       ],
-      "default": "VPS-直连"
+      "default": "VPS-直连-Hy2(弱网)"
+    },
+    {
+      "type": "hysteria2",
+      "tag": "VPS-直连-Hy2(弱网)",
+      "server": "<YOUR_VPS_IP>",
+      "server_port": 8443,
+      "up_mbps": 20,
+      "down_mbps": 50,
+      "password": "<YOUR_HY2_PASSWORD>",
+      "tls": {
+        "enabled": true,
+        "server_name": "vps.example.com",
+        "insecure": true,
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "VPS-直连-Hy2(BBR)",
+      "server": "<YOUR_VPS_IP>",
+      "server_port": 8443,
+      "password": "<YOUR_HY2_PASSWORD>",
+      "tls": {
+        "enabled": true,
+        "server_name": "vps.example.com",
+        "insecure": true,
+        "alpn": [
+          "h3"
+        ]
+      }
     },
     {
       "type": "vless",
@@ -1397,14 +1542,14 @@ Android 系统同一时间只允许**一个 VPN 服务**运行：如果同时装
         "type": "remote",
         "format": "binary",
         "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-        "download_detour": "VPS-直连"
+        "download_detour": "proxy"
       },
       {
         "tag": "geoip-cn",
         "type": "remote",
         "format": "binary",
         "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-        "download_detour": "VPS-直连"
+        "download_detour": "proxy"
       }
     ],
     "final": "proxy"
@@ -1454,9 +1599,9 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 
 ---
 
-## 六、实战踩坑与排错全记录（10 个核心坑）
+## 六、实战踩坑与排错全记录（11 个核心坑）
 
-以下是整个搭建过程中**真实踩过并彻底定位解决**的 10 个高价值坑，强烈建议提前规避：
+以下是整个搭建过程中**真实踩过并彻底定位解决**的 11 个高价值坑，强烈建议提前规避：
 
 ### 坑 1：切换 Cloudflare NS 前未关 DNSSEC，导致全网 `SERVFAIL` 与注册商死锁
 * **现象**：在域名商把 NS 改成 Cloudflare 后，Cloudflare 长时间停留在 Pending 且拒绝签发 Origin CA 证书（报错 `This zone is either not part of your account`）；用 `1.1.1.1` / `8.8.8.8` 查询域名全部返回 `SERVFAIL`；同时原注册商的 DNSSEC 界面提示“等待 NS 传播完成”而锁定无法关闭。
@@ -1518,18 +1663,34 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
   * 本机执行 `ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=4 -o BatchMode=yes <USER>@<YOUR_VPS_IP>`，期望报 **`Connection timed out during banner exchange`**；
   * 或在 VPS 内用 Python 对自身公网 IP `<YOUR_VPS_IP>:22` 建连，直接确认 `TimeoutError: timed out`。
 
+### 坑 11：晚高峰跨海高丢包（17%–22%）叠加默认 TCP `CUBIC`，导致直连吞吐塌缩至十几 KB/s
+* **现象**：家庭 5 GHz Wi-Fi 到路由器完全零丢包（`~2 ms`），VPS 自身出网带宽也高达 `61.6 MB/s`（`~493 Mbps`），但晚高峰通过自建 VLESS Reality 下载 Cloudflare 10 MB 测试文件 20 秒超时仅下 `351 KB`（**`17.6 KB/s`**），网页首包动辄 1–5 秒甚至握手超时。
+* **根因**：
+  1. 晚高峰家宽（如中国移动 CMI）经国际 Transit（如 Tata）直连 GCP Standard Tier 俄勒冈存在约 **17%–22% 的跨海丢包**与 ~216–244 ms 高 RTT；
+  2. GCP Debian 镜像默认使用 **`tcp_congestion_control = cubic`** 且内核 Socket 缓冲区仅 `208 KB`。传统丢包型 TCP CUBIC 面对 17%–22% 高丢包与长 RTT 会反复将拥塞窗口减半，导致吞吐断崖式塌缩；同时单路 TCP 在丢包时会触发队头阻塞与 RTO 握手重试。
+* **解法与同晚高峰实测对比**：
+  1. **底盘升级（零副作用）**：按 [3.1 节](#31-基础准备日志瘦身与内核网络调优bbr) 在 VPS 启用 **`BBR + fq` + 16 MiB Socket 缓冲区 + `tcp_mtu_probing=1`**；
+  2. **同进程叠加 Hysteria 2（零额外内存）**：按 [3.2 节](#32-服务-1sing-boxvless-reality--hysteria-2-双协议代理端口-8443) 在同一 `sing-box` 进程保留 `tcp:8443`（VLESS Reality）的同时新增 `udp:8443`（Hysteria 2），并在客户端同时配置 **Brutal 温和上限版（`20/50 Mbps`）** 与 **无上限 BBR 温和版**（克制带宽可防误烧 200 GiB 免费额度，也方便在遇 UDP QoS 时一键退回 BBR）。
+
+  | 节点模式 | 协议与拥塞控制 | 10 MB 下载耗时 | 实测吞吐 | 相对改造前 |
+  | :--- | :--- | :---: | :---: | :---: |
+  | 改造前基线 | VLESS Reality (`TCP CUBIC`) | 20s 超时（`351 KB`） | `17.6 KB/s` | `1×` |
+  | 仅开 VPS BBR | VLESS Reality (`TCP BBR`) | `13.56 s` | `738 KB/s` | **`42×`** |
+  | 新增 `VPS-直连-Hy2(BBR)` | Hysteria 2 (`QUIC + BBR`) | `4.91 s` | `2.03 MB/s` | **`115×`** |
+  | 新增 `VPS-直连-Hy2(弱网)` | Hysteria 2 (`QUIC + Brutal 20/50M`) | **`3.06 s`** | **`3.26 MB/s`** | **`185×`** |
+
 ---
 
 ## 七、全链路验收清单
 
 完成全部部署后，按下面 7 项逐一验收：
 
-1. **VPS 服务与资源健康**：
+1. **VPS 服务、内核调优与资源健康**：
    ```bash
    ssh -O exit gcp 2>/dev/null || true
-   ssh gcp 'echo "SSH_CONNECTION=$SSH_CONNECTION" && systemctl is-active sing-box caddy memos zotero-webdav vnstat tailscaled && (systemctl is-active fail2ban || true) && grep -v "^#" /etc/resolv.conf | grep -v "^$" && free -h && sudo /usr/local/bin/vps-daily-report.sh --dry-run'
+   ssh gcp 'echo "SSH_CONNECTION=$SSH_CONNECTION" && systemctl is-active sing-box caddy memos zotero-webdav vnstat tailscaled && (systemctl is-active fail2ban || true) && cat /proc/sys/net/core/default_qdisc /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/core/rmem_max && ss -tulpn | grep 8443 && grep -v "^#" /etc/resolv.conf | grep -v "^$" && free -h && sudo /usr/local/bin/vps-daily-report.sh --dry-run'
    ```
-   期望：全新 `ssh gcp` 走 Tailscale 隧道（`100.x -> 100.y 22`）；6 个核心服务全部 `active`、`fail2ban` 为 `inactive`；`/etc/resolv.conf` 仍为 `169.254.169.254`；已用内存约 `450–490 MiB`；日报预览中 `sing-box`、`caddy`、`memos`、`webdav`、`tailscale` 全部 `✅`。
+   期望：全新 `ssh gcp` 走 Tailscale 隧道（`100.x -> 100.y 22`）；6 个核心服务全部 `active`、`fail2ban` 为 `inactive`；内核拥塞控制为 `fq` + `bbr`、缓冲区 `16777216`；`sing-box` 同时监听 `tcp:8443` 与 `udp:8443`；`/etc/resolv.conf` 仍为 `169.254.169.254`；已用内存约 `450–490 MiB`；日报预览中 `sing-box`、`caddy`、`memos`、`webdav`、`tailscale` 全部 `✅`。
 2. **公网严格 HTTPS 验收（不加 `-k`）**：
    ```bash
    curl -sS -I https://notes.example.com/ | head -n 5
@@ -1547,9 +1708,9 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 4. **GCP 防火墙隔离与公网 `22` 封堵验收**：
    * 从非 Cloudflare IP 直接请求 `https://<YOUR_VPS_IP>/` 必须超时被拦（`443` 仅允许 Cloudflare 回源）；
    * 直连公网 SSH `ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=4 <USER>@<YOUR_VPS_IP>` 必须超时（`Connection timed out during banner exchange`），且 VPS 内测试 `<YOUR_VPS_IP>:22` 超时被拦；GCP 仅保留 `allow-iap-ssh`（`35.235.240.0/20`）作控制台网页应急救援；
-   * 旧端口（如 `24443`、`54321`）超时不可达，`8443` 正常连通。
+   * 旧端口（如 `24443`、`54321`）超时不可达，`tcp:8443`（`allow-singbox-8443`）与 `udp:8443`（`allow-singbox-hy2-8443`）均正常连通。
 5. **桌面端代理与 Tailscale 共存验收**：
-   * Clash Verge 中 `VPS-直连` 与 `VPS-经机场中转` 测速均正常，且访问 `https://api.ipify.org` 出口均为 `<YOUR_VPS_IP>`；
+   * Clash Verge 中 `VPS-直连-Hy2(弱网)`、`VPS-直连-Hy2(BBR)`、`VPS-直连` 与 `VPS-经机场中转` 测速均正常，且访问 `https://api.ipify.org` 出口均为 `<YOUR_VPS_IP>`；
    * `tailscale status` 可见本机与 `gcp-vps` 均在线（Tailscale 后台均已 `Expiry disabled`）、`tailscale netcheck` 探测到真实本地 IP 且本机 `/etc/resolv.conf` 未被篡改。
 6. **移动端双栈融合验收**：
    * 手机/平板仅开启 `sing-box`（不开官方 Tailscale App），同时验证：访问外网正常、国内直连正常、`tailscale status` 可见移动设备、Moonlight 可通过 `<YOUR_PC_TAILSCALE_IP>` 串流电脑。
