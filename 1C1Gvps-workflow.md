@@ -40,6 +40,10 @@
 6. [实战踩坑与排错全记录（10 个核心坑）](#六实战踩坑与排错全记录10-个核心坑)
 7. [全链路验收清单](#七全链路验收清单)
 8. [远期扩展路线图](#八远期扩展路线图)
+   - [家庭内网服务公网反代（VPS Tailscale + Caddy，取代 Rathole）](#81-家庭内网服务公网反代vps-tailscale--caddy取代-rathole)
+   - [Zotero WebDAV 迁至 Tailscale 内网](#82-zotero-webdav-迁至-tailscale-内网)
+   - [公网浏览器串流完整版 Zotero（linuxserver/zotero + VPS Caddy）](#83-公网浏览器串流完整版-zoterolinuxserverzotero--vps-caddy)
+   - [其他按需扩展项（公网实验沙盒 / CrossDesk）](#84-其他按需扩展项公网实验沙盒--crossdesk)
 
 ---
 
@@ -434,7 +438,7 @@ sudo ss -tulpn | grep sing-box
 ### 3.3 服务 2：`Caddy`（端口 `443` 统一 HTTPS 反向代理）
 
 * **它是做什么的？**
-  轻量级现代 Web 服务器与反向代理。它独占 VPS 的 `443` 端口，根据请求的域名（Host）将流量安全分发到本机 `127.0.0.1` 的不同内部服务（Memos、WebDAV 以及未来的内网穿透服务），并对直接用 IP 或未知域名访问的请求统一返回 `403`。
+  轻量级现代 Web 服务器与反向代理。它独占 VPS 的 `443` 端口，根据请求的域名（Host）将流量安全分发到本机 `127.0.0.1` 或 Tailscale 内网的不同内部服务（Memos、WebDAV 以及未来经 Tailscale 反代的家庭内网服务），并对直接用 IP 或未知域名访问的请求统一返回 `403`。
 
 #### 安装与放置 15 年 Origin CA 证书
 
@@ -1475,7 +1479,7 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 * **影响与应对**：
   * **大头流量（翻墙）完全不受影响**：因为我们的 `sing-box` 是直连 `8443`（不套 Cloudflare CDN/跳板），正常享受 200 GiB 免费额度；
   * **小头流量（Memos / Zotero WebDAV）**：上传 PDF 属于入站（免费），仅下载时触发该 SKU。纯文字笔记每月仅约 `$0.01–$0.03`，1 GB 文献全量同步约 `$0.08`；
-  * **红线**：绝不要把翻墙、大文件下载或大流量内网穿透套进 Cloudflare 橙云。若追求严格 `$0.00`，可将 `dav.example.com`（或全部 Web 子域名）切回灰云直连，放开 GCP `80/443` 改由 Caddy 自动签发 Let's Encrypt 证书。
+  * **红线**：绝不要把翻墙、大文件下载或大流量内网穿透套进 Cloudflare 橙云。若追求严格 `$0.00`，可将 `dav.example.com`（或全部 Web 子域名）切回灰云直连，放开 GCP `80/443` 改由 Caddy 自动签发 Let's Encrypt 证书；对于 Zotero WebDAV，也可直接按 [8.2 节](#82-zotero-webdav-迁至-tailscale-内网) 迁至 Tailscale 内网，彻底绕开 Cloudflare 计费与公网暴露。
 
 ### 坑 4：Linux 桌面 NetworkManager 下运行 Tailscale 导致 DNS 冲突/回环
 * **现象**：未启用 `systemd-resolved` 的 Debian/Ubuntu 桌面直接运行 `sudo tailscale up` 会覆写 `/etc/resolv.conf` 为 `100.100.100.100`，与 Clash Verge 的 `nameserver: ["system"]` 产生冲突或校园网解析失败。
@@ -1557,8 +1561,86 @@ vless://<YOUR_UUID>@<YOUR_VPS_IP>:8443?encryption=none&flow=xtls-rprx-vision&sec
 
 ## 八、远期扩展路线图
 
-在当前 1C1G（已接入 VPS Tailscale 并停用 `fail2ban`）仍有 `~470–510 MiB` 充裕物理可用内存的前提下，未来可按需低成本扩展：
+在当前 1C1G（已接入 VPS Tailscale 并停用 `fail2ban`）仍有 `~470–510 MiB` 充裕物理可用内存的前提下，未来可按需低成本扩展以下方向：
 
-1. **内网穿透与公网反代（Rathole）**：需要把家里高性能主力机的 Web/开发服务通过公网子域名（如 `dev.example.com`）暴露出来时，在 VPS 上部署 Rust 编写的 **Rathole**（仅占 `~5–15 MiB` 内存，比 FRP 更轻），由 Caddy 统一反代并按需配置 Cloudflare（注意大流量业务不要套橙云以防触发 Carrier Peering 计费）。
-2. **真实公网网络沙盒**：使用独立灰云子域名（如 `lab.example.com`）+ 临时高位端口或按需启停的 Docker 隔离容器做公网协议实验，避免改动宿主机 443/8443 主力业务与防火墙。
-3. **免 Tailscale 临时远程协助（CrossDesk，低优先级备选）**：日常自己设备用 `Sunshine + Moonlight + Tailscale` 已完全足够；仅当需要临时协助他人或从无 Tailscale 环境的公共电脑远程时，再按需启停 `crossdesk-server + Coturn`。
+### 8.1 家庭内网服务公网反代（VPS Tailscale + Caddy，取代 Rathole）
+
+* **方案变更**：**不再计划部署 Rathole（或 FRP）**。由于 VPS 现已常驻 `tailscaled` 并与家里主力机组成私有 Tailnet，Tailscale 原生即可替代内网穿透隧道。
+* **实现方式**：未来需要把家里高性能主力机的 Web/开发服务通过公网子域名（如 `dev.example.com`）暴露出来时，无需在 VPS 和家里额外维护穿透守护进程或新开公网端口，直接在 VPS 的 `/etc/caddy/Caddyfile` 中配置 `reverse_proxy <YOUR_PC_TAILSCALE_IP>:<PORT>` 即可经 WireGuard 加密隧道回源。
+* **计费提醒**：大流量业务不要套 Cloudflare 橙云，以免触发 GCP Carrier Peering（约 `$0.08/GiB`）独立计费（见 [坑 3](#坑-3gcp-standard-tier-经-cloudflare-橙云回源不走-200-gib-免费额度)）。
+
+---
+
+### 8.2 Zotero WebDAV 迁至 Tailscale 内网
+
+* **为什么迁移**：
+  1. **规避 Cloudflare 回源计费**：直连 Tailscale 内网绕开 Cloudflare 橙云，不再触发 GCP Carrier Peering（SKU `984A-1F27-2D1F`，约 `$0.08/GiB`），流量正常计入 GCP Standard Tier 每月 `200 GiB` 免费出站额度；
+  2. **解除 `100 MB` 单文件限制**：绕开 Cloudflare Free 套餐的单次请求上传体积上限，同步超大 PDF/附件不受阻；
+  3. **零公网暴露 + 传输加密**：彻底收回 WebDAV 的公网入口，传输层已由 Tailscale WireGuard 端到端加密（无需再单独维护 TLS 证书）。
+  * *(前提：同步附件时，客户端设备需处于 Tailscale 在线状态——桌面端已常驻 `tailscaled`，移动端已通过 `sing-box` 内置 Tailscale Endpoint 自动在线。)*
+
+* **实施步骤（直接绑定 VPS 的 Tailscale IP）**：
+  1. **修改 VPS 的 `zotero-webdav.service`**：
+     编辑 `/etc/systemd/system/zotero-webdav.service`，在 `[Unit]` 中补充 `tailscaled.service` 依赖顺序，并将 `--bind 127.0.0.1` 改为绑定 VPS 的 Tailscale IP（过渡期也可并列传两个 `--bind` 兼容旧入口）：
+     ```ini
+     [Unit]
+     Description=Zotero WebDAV (dufs)
+     After=network.target tailscaled.service
+     Wants=tailscaled.service
+
+     [Service]
+     Type=simple
+     User=zotero
+     Group=zotero
+     EnvironmentFile=/etc/dufs/zotero.env
+     ExecStart=/usr/local/bin/dufs --bind <YOUR_VPS_TS_IP> --port 5240 --allow-all --auth "${DUFS_AUTH}" /var/lib/zotero-webdav
+     ```
+     重载并重启服务：
+     ```bash
+     sudo systemctl daemon-reload
+     sudo systemctl restart zotero-webdav
+     ```
+     完成后，仅 Tailnet 内设备可访问 `http://<YOUR_VPS_TS_IP>:5240`。
+  2. **更新各端 Zotero 客户端配置**（桌面端 / 平板 / 手机）：
+     进入 **设置 → 同步 → 文件同步（WebDAV）**：
+     * 协议选择 **`http`**（底层 Tailscale WireGuard 隧道已加密）；
+     * URL 填写 **`<YOUR_VPS_TS_IP>:5240`**（Zotero 会自动在末尾拼接 `/zotero/`）；
+     * 用户名保持 `zotero`，密码仍为 `/etc/dufs/zotero.env` 中的 `<YOUR_WEBDAV_PASSWORD>`；
+     * 点击 **验证服务器** 确认同步正常。
+  3. **收尾清理（全部设备验通后可选执行）**：
+     * 从 VPS `/etc/caddy/Caddyfile` 中移除 `https://dav.example.com:443` 反代块并执行 `sudo systemctl reload caddy`；
+     * 在 Cloudflare DNS 中删除 `dav.example.com` 的 `A` 记录。
+
+---
+
+### 8.3 公网浏览器串流完整版 Zotero（`linuxserver/zotero` + VPS Caddy）
+
+* **使用场景**：在借用电脑、公共设备或不方便安装客户端/Tailscale 的场合下，通过任意公网浏览器直接触达自己完整版开源 Zotero 桌面界面——完整保留 PDF 高亮标注、侧边栏笔记、全文检索与复制粘贴。
+* **核心架构**：
+  ```mermaid
+  flowchart LR
+      B["任意公网浏览器"] -->|"HTTPS"| CF["zotero.example.com (Cloudflare Zero Trust Access)"]
+      CF -->|"443 回源"| CADDY["GCP VPS Caddy (仅做轻量反代)"]
+      CADDY -->|"Tailscale 加密隧道 (无需 Rathole)"| HOME["家里主力机 Docker: lscr.io/linuxserver/zotero (Selkies/KasmVNC 仅串流 Zotero 窗口)"]
+  ```
+  * **优势**：单应用容器级隔离（公网只暴露 Zotero 窗口，不暴露家里主机的完整桌面与本地文件）；GUI 渲染与约 `1 GiB` 内存开销全部留在家里主力机，1C1G VPS 零算力压力。
+
+* **部署前需注意的 4 个要点**：
+  1. **数据同步（严禁直接挂载宿主机正在使用的 `~/Zotero` 目录）**：
+     Zotero 底层为 SQLite，两个 Zotero 实例同时打开同一数据目录会导致锁死甚至数据库损坏。正确做法是给容器分配独立数据卷，在容器内登录同一个 Zotero 账号 + 同一个自建 WebDAV，由 Zotero 原生机制自动完成文献条目、标注与 PDF 附件的双向同步。
+  2. **公网安全加固（双重门禁）**：
+     在 `zotero.example.com` 前端开启 **Cloudflare Zero Trust Access**（免费版支持最多 50 个用户，推荐配置邮箱一次性验证码或 GitHub/Google OAuth），让未通过身份验证的请求在 Cloudflare 边缘直接拦截、根本不触达源站 VPS；同时在容器侧配置 `CUSTOM_USER` 与 `PASSWORD` 作为第二道防护。
+  3. **流量、计费与在线前提**：
+     Selkies/KasmVNC 对静态阅读画面采用增量帧传输，轻度查阅 PDF 与笔记约消耗数十 MB 至 `~150 MB/小时`；在 Cloudflare 橙云回源触发 GCP Carrier Peering（约 `$0.08/GiB`）的情况下，每小时约 `$0.01`，适合偶尔外出应急查阅（避免长时间高频滚动/高帧率会话）。此外需保持家里主力机在线（或配合路由器/内网设备 WOL 远程唤醒）。
+  4. **中文字体、输入法与容器稳定性配置**：
+     部署镜像 `lscr.io/linuxserver/zotero:latest`（Caddy 反代容器 HTTP 端口 `3000`）时，需显式配置共享内存与中文字体，避免中文文献/笔记显示乱码方块：
+     * 设置 `shm_size: "1gb"`（保证 Zotero 与渲染进程稳定不崩溃）；
+     * 设置环境变量：`LC_ALL=zh_CN.UTF-8`、`DOCKER_MODS=linuxserver/mods:universal-package-install`、`INSTALL_PACKAGES=font-noto-cjk`；
+     * 网页端输入中文笔记时，打开 KasmVNC / Selkies 左侧边栏的 **IME（输入法）模式** 即可调用本地中文输入法。
+
+---
+
+### 8.4 其他按需扩展项（公网实验沙盒 / CrossDesk）
+
+1. **真实公网网络沙盒**：使用独立灰云子域名（如 `lab.example.com`）+ 临时高位端口或按需启停的 Docker 隔离容器做公网协议实验，避免改动宿主机 `443`/`8443` 主力业务与防火墙。
+2. **免 Tailscale 临时远程协助（CrossDesk，低优先级备选）**：日常自己设备用 `Sunshine + Moonlight + Tailscale` 已完全足够；仅当需要临时协助他人或从无 Tailscale 环境的公共电脑远程完整桌面时，再按需启停 `crossdesk-server + Coturn`。
